@@ -1,6 +1,9 @@
 """Domain models for the Cloud Dev Agent."""
 
 from .models import (
+    AgentRunRequest,
+    ExecutionContext,
+    ExecutionTraceEntry,
     GenerationResult,
     ImplementationPlan,
     NormalizedRequirement,
@@ -10,6 +13,9 @@ from .models import (
 )
 
 __all__ = [
+    "AgentRunRequest",
+    "ExecutionContext",
+    "ExecutionTraceEntry",
     "GenerationResult",
     "ImplementationPlan",
     "NormalizedRequirement",

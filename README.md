@@ -13,6 +13,13 @@ Cloud Dev Agent is a spec-driven scaffolding system for turning a user requireme
 
 The current workflow is spec-driven internally. A natural-language requirement is first interpreted into a structured `NormalizedRequirement`, then everything else runs from that structure.
 
+The runtime is still single-process today, but it is now future-ready for multi-agent evolution:
+
+- each stage has an explicit role
+- orchestration runs through a shared execution context
+- every run emits an execution trace
+- stages are typed behind role-oriented contracts so they can later become delegated agents
+
 Interpreter modes:
 
 - `auto`: try Gemini, then OpenAI, then deterministic parsing
@@ -110,6 +117,21 @@ Outputs:
 - Markdown specs are written to `specs/`
 - generated project scaffolds are written to `generated/`
 - the CLI prints the spec path, project path, branch name, and optional commit SHA
+
+## Future-Ready Architecture
+
+The current implementation is intentionally single-agent in execution, but the internal design is prepared for a later hybrid or multi-agent model.
+
+Current pipeline roles:
+
+- `requirement_analyst`
+- `spec_author`
+- `planner`
+- `generator`
+- `validator`
+- `delivery`
+
+These roles are orchestrated sequentially today, and each stage records an execution trace. That means a future version can replace any role with a specialized remote agent without changing the end-to-end control flow or result contract.
 
 ## Repo Layout
 

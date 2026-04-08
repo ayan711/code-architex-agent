@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..domain.models import GenerationResult
-from .git_service import GitService
+from ..domain.models import (
+    AgentRunRequest,
+    ExecutionContext,
+    ExecutionTraceEntry,
+    GenerationResult,
+)
+from .contracts import CodeGenerationAgent, PlanningAgent, RequirementAnalyst, SpecAuthor, ValidationAgent
+from .delivery import DeliveryCoordinator
 from .interpreter import RequirementInterpreter, build_requirement_interpreter
 from .planner import Planner
 from .python_generator import PythonGenerator
@@ -19,12 +25,12 @@ class CloudDevAgent:
     def __init__(
         self,
         repo_root: Path,
-        interpreter: RequirementInterpreter | None = None,
-        spec_generator: SpecGenerator | None = None,
-        planner: Planner | None = None,
-        python_generator: PythonGenerator | None = None,
-        validator: ProjectValidator | None = None,
-        git_service: GitService | None = None,
+        interpreter: RequirementAnalyst | None = None,
+        spec_generator: SpecAuthor | None = None,
+        planner: PlanningAgent | None = None,
+        python_generator: CodeGenerationAgent | None = None,
+        validator: ValidationAgent | None = None,
+        delivery: DeliveryCoordinator | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.interpreter = interpreter or build_requirement_interpreter()
@@ -32,7 +38,7 @@ class CloudDevAgent:
         self.planner = planner or Planner()
         self.python_generator = python_generator or PythonGenerator()
         self.validator = validator or ProjectValidator()
-        self.git_service = git_service or GitService()
+        self.delivery = delivery or DeliveryCoordinator()
 
     def run(
         self,
@@ -45,40 +51,182 @@ class CloudDevAgent:
         create_branch: bool = False,
         commit: bool = False,
     ) -> GenerationResult:
-        absolute_specs_dir = self.repo_root / Path(specs_dir)
-        absolute_generated_dir = self.repo_root / Path(generated_dir)
-
-        requirement = self.interpreter.interpret(
+        request = AgentRunRequest(
             prompt=prompt,
             repo_name=repo_name,
             language=language,
+            specs_dir=self.repo_root / Path(specs_dir),
+            generated_dir=self.repo_root / Path(generated_dir),
             package_name=package_name,
+            create_branch=create_branch,
+            commit=commit,
         )
-        document = self.spec_generator.build(requirement=requirement, specs_dir=absolute_specs_dir)
-        plan = self.planner.build(
-            requirement=requirement,
-            spec_id=document.spec_id,
-            generated_dir=absolute_generated_dir,
+        context = ExecutionContext(request=request, repo_root=self.repo_root)
+
+        self._interpret_requirement(context)
+        self._author_spec(context)
+        self._build_plan(context)
+        self._prepare_branch(context)
+        self._generate_code(context)
+        self._validate_output(context)
+        self._commit_output(context)
+        return self._build_result(context)
+
+    def _interpret_requirement(self, context: ExecutionContext) -> None:
+        request = context.request
+        requirement = self.interpreter.interpret(
+            prompt=request.prompt,
+            repo_name=request.repo_name,
+            language=request.language,
+            package_name=request.package_name,
+        )
+        context.requirement = requirement
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="requirement_analyst",
+                actor=type(self.interpreter).__name__,
+                action="interpret_requirement",
+                status="completed",
+                summary=f"Normalized {request.language} request using {requirement.source}.",
+                metadata={"source": requirement.source, "app_type": requirement.app_type},
+            )
         )
 
-        if create_branch:
-            self.git_service.create_or_switch_branch(self.repo_root, plan.branch_name)
-
+    def _author_spec(self, context: ExecutionContext) -> None:
+        assert context.requirement is not None
+        document = self.spec_generator.build(
+            requirement=context.requirement,
+            specs_dir=context.request.specs_dir,
+        )
         spec_path = self.spec_generator.write(document)
-        files_written = self.python_generator.generate(requirement=requirement, plan=plan, spec_path=spec_path)
-        validation_report = self.validator.validate(plan)
+        context.spec_document = document
+        context.spec_path = spec_path
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="spec_author",
+                actor=type(self.spec_generator).__name__,
+                action="author_spec",
+                status="completed",
+                summary=f"Created Markdown spec {document.spec_id}.",
+                metadata={"spec_path": str(spec_path)},
+            )
+        )
 
-        commit_sha = None
-        if commit:
-            paths_to_commit = [spec_path, *files_written]
-            message = f"Generate Python scaffold for {document.spec_id}"
-            commit_sha = self.git_service.commit_paths(self.repo_root, paths_to_commit, message)
+    def _build_plan(self, context: ExecutionContext) -> None:
+        assert context.requirement is not None
+        assert context.spec_document is not None
+        plan = self.planner.build(
+            requirement=context.requirement,
+            spec_id=context.spec_document.spec_id,
+            generated_dir=context.request.generated_dir,
+        )
+        context.plan = plan
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="planner",
+                actor=type(self.planner).__name__,
+                action="build_plan",
+                status="completed",
+                summary=f"Planned {len(plan.files)} generated files.",
+                metadata={"branch_name": plan.branch_name, "project_root": str(plan.project_root)},
+            )
+        )
 
+    def _prepare_branch(self, context: ExecutionContext) -> None:
+        assert context.plan is not None
+        self.delivery.prepare_branch(
+            repo_root=context.repo_root,
+            branch_name=context.plan.branch_name,
+            enabled=context.request.create_branch,
+        )
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="delivery",
+                actor=type(self.delivery).__name__,
+                action="prepare_branch",
+                status="completed" if context.request.create_branch else "skipped",
+                summary=(
+                    f"Prepared branch {context.plan.branch_name}."
+                    if context.request.create_branch
+                    else "Branch creation skipped for this run."
+                ),
+                metadata={"branch_name": context.plan.branch_name},
+            )
+        )
+
+    def _generate_code(self, context: ExecutionContext) -> None:
+        assert context.requirement is not None
+        assert context.plan is not None
+        assert context.spec_path is not None
+        context.files_written = self.python_generator.generate(
+            requirement=context.requirement,
+            plan=context.plan,
+            spec_path=context.spec_path,
+        )
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="generator",
+                actor=type(self.python_generator).__name__,
+                action="generate_code",
+                status="completed",
+                summary=f"Wrote {len(context.files_written)} scaffold files.",
+                metadata={"project_root": str(context.plan.project_root)},
+            )
+        )
+
+    def _validate_output(self, context: ExecutionContext) -> None:
+        assert context.plan is not None
+        report = self.validator.validate(context.plan)
+        context.validation_report = report
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="validator",
+                actor=type(self.validator).__name__,
+                action="validate_output",
+                status="completed",
+                summary="Validation completed." if report.passed else "Validation reported missing files.",
+                metadata={"passed": str(report.passed).lower(), "checks": str(len(report.checks))},
+            )
+        )
+
+    def _commit_output(self, context: ExecutionContext) -> None:
+        assert context.plan is not None
+        assert context.spec_document is not None
+        assert context.spec_path is not None
+        commit_sha = self.delivery.commit_generated(
+            repo_root=context.repo_root,
+            enabled=context.request.commit,
+            spec_path=context.spec_path,
+            files_written=context.files_written,
+            message=f"Generate Python scaffold for {context.spec_document.spec_id}",
+        )
+        context.commit_sha = commit_sha
+        context.trace.append(
+            ExecutionTraceEntry(
+                role="delivery",
+                actor=type(self.delivery).__name__,
+                action="commit_output",
+                status="completed" if context.request.commit else "skipped",
+                summary=(
+                    f"Committed generated output at {commit_sha}."
+                    if commit_sha
+                    else "Commit skipped for this run."
+                ),
+                metadata={"branch_name": context.plan.branch_name},
+            )
+        )
+
+    def _build_result(self, context: ExecutionContext) -> GenerationResult:
+        assert context.requirement is not None
+        assert context.plan is not None
+        assert context.spec_path is not None
         return GenerationResult(
-            spec_path=spec_path,
-            project_root=plan.project_root,
-            branch_name=plan.branch_name,
-            files_written=files_written,
-            validation_report=validation_report,
-            commit_sha=commit_sha,
+            spec_path=context.spec_path,
+            project_root=context.plan.project_root,
+            branch_name=context.plan.branch_name,
+            requirement_source=context.requirement.source,
+            files_written=context.files_written,
+            validation_report=context.validation_report,
+            commit_sha=context.commit_sha,
+            execution_trace=context.trace,
         )
